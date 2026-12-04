@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- What: topgrade tray's settings (Plasma KConfigXT schema).
+     Why: the terminal for Update all and how often to check differ per desktop. -->
+<kcfg xmlns="http://www.kde.org/standards/kcfg/1.0"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.kde.org/standards/kcfg/1.0 http://www.kde.org/standards/kcfg/1.0/kcfg.xsd">
+  <kcfgfile name=""/>
+  <group name="General">
+    <entry name="terminalCommand" type="String">
+      <label>Terminal command that runs a program, e.g. "ghostty -e"; empty: xdg-terminal-exec, else konsole -e</label>
+      <default></default>
+    </entry>
+    <entry name="checkIntervalHours" type="Int">
+      <label>Hours between checks</label>
+      <default>2</default>
+    </entry>
+  </group>
+</kcfg>

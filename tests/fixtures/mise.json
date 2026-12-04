@@ -1,0 +1,4 @@
+{
+  "aqua:anomalyco/opencode": {"name": "aqua:anomalyco/opencode", "requested": "latest", "current": "2.4.0", "latest": "2.4.1"},
+  "amp": {"name": "amp", "requested": "latest", "current": null, "latest": "0.0.1"}
+}

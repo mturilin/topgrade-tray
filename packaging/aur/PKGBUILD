@@ -1,0 +1,32 @@
+# What: AUR package for topgrade tray (a Plasma 6 system tray widget).
+# Why: `yay -S plasma6-applets-topgrade-tray` on Arch-based systems; the AUR
+#      naming convention for Plasma 6 widgets is plasma6-applets-*.
+# Design notes: installs the widget system-wide under
+#      /usr/share/plasma/plasmoids/<id>; the checker is inside it. Update
+#      pkgver and the sha256sum (updpkgsums) for each release tag.
+# Maintainer: Mikhail Turilin
+pkgname=plasma6-applets-topgrade-tray
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Plasma 6 system tray widget: shows what topgrade would update, and runs it"
+arch=('any')
+url="https://github.com/mturilin/topgrade-tray"
+license=('MIT')
+depends=('plasma-workspace' 'python' 'topgrade')
+optdepends=('pacman-contrib: pacman update check (checkupdates)'
+            'paru: AUR update check'
+            'yay: AUR update check'
+            'flatpak: Flatpak update check'
+            'mise: mise tool update check'
+            'fwupd: firmware update check'
+            'xdg-terminal-exec: default terminal for Update all')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+  cd "topgrade-tray-$pkgver"
+  local dest="$pkgdir/usr/share/plasma/plasmoids/io.github.mturilin.topgradetray"
+  install -d "$dest"
+  cp -r package/. "$dest/"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

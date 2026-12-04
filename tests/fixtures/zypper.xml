@@ -1,0 +1,10 @@
+<?xml version='1.0'?>
+<stream>
+<message type="info">Loading repository data...</message>
+<update-status version="0.6">
+<update-list>
+<update kind="package" name="openSUSE-build-key" edition="1.0-69.1" arch="aarch64" edition-old="1.0-68.1"><summary>The public gpg keys for rpm package signature verification</summary><source url="http://download.opensuse.org/update/tumbleweed" alias="repo-update"/></update>
+<update kind="patch" name="openSUSE-2026-1" edition="1" arch="noarch"><summary>a patch</summary></update>
+</update-list>
+</update-status>
+</stream>

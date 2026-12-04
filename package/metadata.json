@@ -1,0 +1,17 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Authors": [{ "Name": "Mikhail Turilin" }],
+        "Category": "System Information",
+        "Description": "Shows what topgrade would update, and runs it",
+        "Icon": "system-software-update",
+        "Id": "io.github.mturilin.topgradetray",
+        "License": "MIT",
+        "Name": "topgrade tray",
+        "Version": "0.1.0",
+        "Website": "https://github.com/mturilin/topgrade-tray"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "X-Plasma-NotificationArea": "true",
+    "X-Plasma-NotificationAreaCategory": "SystemServices"
+}

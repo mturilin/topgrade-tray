@@ -1,0 +1,401 @@
+#!/usr/bin/env python3
+"""
+What: Lists what topgrade would update on this machine and writes the result
+      to $XDG_STATE_HOME/topgrade-tray/state.json for the topgrade-tray
+      Plasma widget.
+
+Why: topgrade upgrades everything in one run but cannot report what is
+     pending (no check mode, topgrade-rs/topgrade#2274). This script reads
+     the same ~/.config/topgrade.toml topgrade reads, so the tray's list and
+     what "Update all" does stay in step.
+
+Design notes:
+- Each topgrade entry maps to zero or more checks:
+    `only` steps: system (pacman + AUR, or zypper), flatpak, mise, firmware;
+    [commands] / [pre_commands] / [post_commands]: by name, a custom check
+    from ~/.config/topgrade-tray/checks.toml; `omarchy update` is built in
+    (Omarchy's updater: pacman + AUR + mise).
+  An entry with no check becomes a category with status "na" and a short
+  note, so nothing topgrade runs is silently left out.
+- Every category has a status the widget shows as a pill: "updates", "ok",
+  "error" or "na". Any "error" makes the overall status "error", so a
+  failed run never shows as "up to date".
+- Every check is read-only and runs as the user; none needs root.
+- The state file is replaced atomically and runs are serialised with a lock,
+  so the widget's timer and "Check now" can overlap safely.
+- Standard library only (tomllib needs Python 3.11+).
+
+Gotchas:
+- Shipped inside the widget package (contents/code/); the widget runs it
+  with `python3 <path>`, so it needs no exec bit.
+- Without an `only` list in topgrade.toml, topgrade runs every step it
+  detects; this script cannot know which, and says so as one N/A category.
+- zypper is read from its cached metadata (refreshing needs root), so the
+  openSUSE list is as fresh as the last refresh by PackageKit, Discover or
+  `zypper refresh`.
+- paru/yay -Qua exit 1 both when nothing is pending and on errors; exit 1
+  with no updates and only "warning" lines is read as "nothing pending".
+"""
+
+import argparse
+import datetime
+import fcntl
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+import urllib.request
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+HOME = Path.home()
+CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config"))
+STATE_HOME = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local" / "state"))
+DEFAULT_CONFIG = CONFIG_HOME / "topgrade.toml"
+DEFAULT_CHECKS = CONFIG_HOME / "topgrade-tray" / "checks.toml"
+DEFAULT_STATE = STATE_HOME / "topgrade-tray" / "state.json"
+TIMEOUT = 180
+
+LABELS = {
+    "pacman": "System packages",
+    "zypper": "System packages",
+    "aur": "AUR",
+    "flatpak": "Flatpak",
+    "mise": "mise tools",
+    "firmware": "Firmware",
+}
+
+STEP_LABELS = {
+    "shell": "Fish plugins",
+    "system": "System packages",
+    "git_repos": "Git repositories",
+    "containers": "Containers",
+    "cargo": "Cargo crates",
+    "npm": "npm packages",
+    "pip3": "pip packages",
+    "brew_formula": "Homebrew formulae",
+    "brew_cask": "Homebrew casks",
+}
+
+
+class CheckError(Exception):
+    pass
+
+
+def run(cmd, ok_codes=(0,), shell=False):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=TIMEOUT, shell=shell)
+    except FileNotFoundError:
+        raise CheckError(f"{cmd[0]} not found")
+    except subprocess.TimeoutExpired:
+        raise CheckError(f"timed out after {TIMEOUT}s")
+    if p.returncode not in ok_codes:
+        msg = (p.stderr or p.stdout).strip().splitlines()
+        shown = cmd if isinstance(cmd, str) else " ".join(cmd)
+        raise CheckError(f"{shown} exited {p.returncode}" + (f": {msg[-1]}" if msg else ""))
+    return p
+
+
+# ── Output parsers (pure; covered by tests/) ─────────────────────────────────
+
+ARROW = re.compile(r"^(\S+)\s+(\S+)\s+->\s+(\S+)")
+
+
+def parse_arrows(text):
+    """`name current -> new` lines (checkupdates, paru/yay -Qua, custom checks)."""
+    items = []
+    for line in text.splitlines():
+        m = ARROW.match(line.strip())
+        if m:
+            items.append({"name": m[1], "current": m[2], "new": m[3]})
+    return items
+
+
+def parse_flatpak(text):
+    """`flatpak remote-ls --updates --columns=application,version` output."""
+    items = []
+    for line in text.splitlines():
+        parts = line.split("\t")
+        if parts and parts[0].strip():
+            items.append({"name": parts[0].strip(), "current": "", "new": parts[1].strip() if len(parts) > 1 else ""})
+    return items
+
+
+def parse_mise(text):
+    """`mise outdated --json`; tools configured but never installed are not upgrades."""
+    data = json.loads(text or "{}")
+    return [
+        {"name": name, "current": info.get("current") or "", "new": info.get("latest") or ""}
+        for name, info in sorted(data.items())
+        if info.get("current")
+    ]
+
+
+def parse_zypper(text):
+    """`zypper --xmlout list-updates`: <update kind="package" name= edition= edition-old=>."""
+    if not text.strip():
+        return []
+    root = ET.fromstring(text)
+    items = []
+    for u in root.iter("update"):
+        if u.get("kind", "package") != "package":
+            continue
+        items.append({"name": u.get("name", ""), "current": u.get("edition-old", ""), "new": u.get("edition", "")})
+    return items
+
+
+def parse_fwupd(text):
+    """`fwupdmgr get-updates --json`: devices with at least one release."""
+    items = []
+    for dev in json.loads(text or "{}").get("Devices", []):
+        releases = dev.get("Releases") or []
+        if releases:
+            items.append({"name": dev.get("Name", "device"), "current": dev.get("Version", ""), "new": releases[0].get("Version", "")})
+    return items
+
+
+def version_tuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", v.split("-")[0]))
+
+
+def aur_failed(returncode, stdout, stderr):
+    """paru/yay -Qua: the last real error line, or None when nothing failed."""
+    if returncode != 1 or parse_arrows(stdout):
+        return None
+    problems = [l for l in stderr.splitlines() if l.strip() and not l.lstrip().lower().startswith("warning")]
+    return problems[-1].strip() if problems else None
+
+
+# ── Checks (each returns a list of {name, current, new}) ─────────────────────
+
+def check_pacman():
+    # checkupdates: 0 = updates, 2 = none, 1 = error.
+    return parse_arrows(run(["checkupdates", "--nocolor"], ok_codes=(0, 2)).stdout)
+
+
+def check_aur():
+    helper = shutil.which("paru") or shutil.which("yay")
+    if not helper:
+        return []
+    p = run([helper, "-Qua"], ok_codes=(0, 1))
+    err = aur_failed(p.returncode, p.stdout, p.stderr)
+    if err:
+        raise CheckError(f"{Path(helper).name} -Qua failed: {err}")
+    return parse_arrows(p.stdout)
+
+
+def check_zypper():
+    p = run(["zypper", "--non-interactive", "--no-refresh", "--xmlout", "list-updates"])
+    try:
+        return parse_zypper(p.stdout)
+    except ET.ParseError as e:
+        raise CheckError(f"cannot read zypper's output: {e}")
+
+
+def check_flatpak():
+    return parse_flatpak(run(["flatpak", "remote-ls", "--updates", "--columns=application,version"]).stdout)
+
+
+def check_mise():
+    return parse_mise(run(["mise", "outdated", "--json"]).stdout)
+
+
+def check_firmware():
+    # get-updates: 0 = updates, 2 = nothing to do.
+    p = run(["fwupdmgr", "get-updates", "--json", "--no-unreported-check", "--no-metadata-check"], ok_codes=(0, 2))
+    return [] if p.returncode == 2 else parse_fwupd(p.stdout)
+
+
+BUILTIN = {
+    "pacman": check_pacman,
+    "aur": check_aur,
+    "zypper": check_zypper,
+    "flatpak": check_flatpak,
+    "mise": check_mise,
+    "firmware": check_firmware,
+}
+
+
+def github_latest(repo):
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{repo}/releases/latest",
+        headers={"Accept": "application/vnd.github+json", "User-Agent": "topgrade-tray"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.load(r)["tag_name"].lstrip("v")
+    except Exception as e:
+        raise CheckError(f"GitHub latest release of {repo}: {e}")
+
+
+def check_custom(name, spec):
+    """A check from checks.toml for the topgrade command `name`."""
+    kind = spec.get("type")
+    if kind == "command":
+        return parse_arrows(run(spec["command"], shell=True).stdout)
+    if kind == "github-release":
+        out = run(shlex.split(spec["version_command"])).stdout
+        m = re.search(r"(\d+(?:\.\d+)+\S*)", out)
+        if not m:
+            raise CheckError(f"cannot read a version from: {out.strip()[:80]}")
+        current, latest = m[1], github_latest(spec["repo"])
+        if version_tuple(latest) > version_tuple(current):
+            return [{"name": spec.get("package", name.lower()), "current": current, "new": latest}]
+        return []
+    raise CheckError(f'checks.toml: "{name}" has unknown type {kind!r} (use "command" or "github-release")')
+
+
+# ── Mapping topgrade.toml to categories ─────────────────────────────────────
+
+def fisher_installed():
+    if not shutil.which("fish"):
+        return False
+    try:
+        return subprocess.run(["fish", "-c", "type -q fisher"], capture_output=True, timeout=20).returncode == 0
+    except (subprocess.TimeoutExpired, OSError):
+        return False
+
+
+def system_checks(which=shutil.which):
+    if which("pacman"):
+        return ["pacman", "aur"]
+    if which("zypper"):
+        return ["zypper"]
+    return None
+
+
+def plan(config, custom, which=shutil.which, has_fisher=fisher_installed):
+    """Categories to show, in order: dicts with id, label and either
+    `builtin` (a BUILTIN key), `custom` (a checks.toml spec) or `note` (N/A)."""
+    builtins, customs, na = [], [], []
+
+    def add(*ids):
+        for i in ids:
+            if i not in builtins:
+                builtins.append(i)
+
+    def na_cat(key, note, label=None):
+        na.append({"id": f"na:{key}", "label": label or STEP_LABELS.get(key, key), "note": note})
+
+    def commands(kind, table):
+        for name, cmd in (table or {}).items():
+            if name in custom:
+                customs.append({"id": f"custom:{name}", "label": name, "custom": custom[name]})
+            elif "omarchy update" in cmd:
+                add("pacman", "aur", "mise")
+            else:
+                na_cat(name, f"{kind}, no check in checks.toml", label=name)
+
+    only = (config.get("misc") or {}).get("only")
+    if only is None:
+        na_cat("default", "no `only` list in topgrade.toml", label="Other topgrade steps")
+        only = []
+    for step in only:
+        if step == "system":
+            ids = system_checks(which)
+            if ids:
+                add(*ids)
+            else:
+                na_cat("system", "no check for this distro yet")
+        elif step in ("flatpak", "mise", "firmware"):
+            # topgrade skips a step whose tool is not installed; so does the tray.
+            if which({"firmware": "fwupdmgr"}.get(step, step)):
+                add(step)
+        elif step == "custom_commands":
+            commands("command", config.get("commands"))
+        elif step == "shell":
+            na_cat("shell", "no preview" if has_fisher() else "fisher not installed")
+        else:
+            na_cat(step, "no preview")
+    commands("pre command", config.get("pre_commands"))
+    commands("post command", config.get("post_commands"))
+
+    order = list(BUILTIN)
+    cats = [{"id": b, "label": LABELS[b], "builtin": b} for b in sorted(builtins, key=order.index)]
+    return cats + customs + na
+
+
+def run_category(cat):
+    source = {"id": cat["id"], "label": cat["label"], "status": "ok", "note": cat.get("note", ""), "items": [], "error": None}
+    if "note" in cat:
+        source["status"] = "na"
+        return source
+    try:
+        items = BUILTIN[cat["builtin"]]() if "builtin" in cat else check_custom(cat["label"], cat["custom"])
+        source["items"] = items
+        source["status"] = "updates" if items else "ok"
+    except (CheckError, json.JSONDecodeError, KeyError) as e:
+        source["error"] = f"checks.toml: missing {e}" if isinstance(e, KeyError) else str(e)
+        source["status"] = "error"
+    return source
+
+
+# ── Main ─────────────────────────────────────────────────────────────────────
+
+def load_toml(path, required):
+    try:
+        with open(path, "rb") as f:
+            return tomllib.load(f)
+    except FileNotFoundError:
+        if required:
+            raise
+        return {}
+
+
+def write_state(path, state):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".state.")
+    with os.fdopen(fd, "w") as f:
+        json.dump(state, f, indent=2)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="List what topgrade would update; write topgrade-tray's state file.")
+    ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="topgrade config (default: %(default)s)")
+    ap.add_argument("--checks", type=Path, default=DEFAULT_CHECKS, help="custom checks (default: %(default)s)")
+    ap.add_argument("--state", type=Path, default=DEFAULT_STATE, help="state file to write (default: %(default)s)")
+    args = ap.parse_args()
+
+    args.state.parent.mkdir(parents=True, exist_ok=True)
+    with open(args.state.parent / ".lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = {
+            "version": 2,
+            "checked_at": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+            "status": "ok",
+            "error": None,
+            "count": 0,
+            "sources": [],
+        }
+        try:
+            config = load_toml(args.config, required=True)
+            custom = load_toml(args.checks, required=False).get("checks", {})
+        except (OSError, tomllib.TOMLDecodeError) as e:
+            state.update(status="error", error=f"cannot read the configuration: {e}")
+            write_state(args.state, state)
+            print(state["error"], file=sys.stderr)
+            return 1
+
+        state["sources"] = [run_category(c) for c in plan(config, custom)]
+        state["count"] = sum(len(s["items"]) for s in state["sources"])
+        failed = [s for s in state["sources"] if s["status"] == "error"]
+        if failed:
+            state["status"] = "error"
+            state["error"] = "; ".join(f"{s['label']}: {s['error']}" for s in failed)
+        write_state(args.state, state)
+
+    for s in state["sources"]:
+        detail = {"updates": f"{len(s['items'])} update{'' if len(s['items']) == 1 else 's'}", "ok": "up to date", "error": s["error"], "na": f"N/A ({s['note']})"}[s["status"]]
+        print(f"{s['label']}: {detail}")
+    return 0 if state["status"] == "ok" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

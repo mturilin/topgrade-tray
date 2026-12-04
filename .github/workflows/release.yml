@@ -1,0 +1,28 @@
+# What: on a v* tag, run the tests, build the .plasmoid and attach it to a
+#       GitHub release.
+# Why: the release asset is the install file for users and for scripted
+#      installs; building it in CI keeps it reproducible.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Version matches tag
+        run: |
+          v=$(python3 -c 'import json;print(json.load(open("package/metadata.json"))["KPlugin"]["Version"])')
+          test "v$v" = "$GITHUB_REF_NAME" || { echo "metadata.json Version $v does not match tag $GITHUB_REF_NAME"; exit 1; }
+      - run: make test
+      - run: make plasmoid
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/*.plasmoid --title "$GITHUB_REF_NAME" --generate-notes

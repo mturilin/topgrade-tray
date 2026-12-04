@@ -11,7 +11,10 @@ This widget asks each of those sources itself, using the same
 `~/.config/topgrade.toml` topgrade reads, so what the tray lists is what
 topgrade will touch.
 
-<!-- screenshots: docs/screenshots/ -->
+<p>
+  <img src="docs/screenshots/popup.png" width="420" alt="topgrade tray popup: categories with their status">
+  <img src="docs/screenshots/popup-expanded.png" width="420" alt="topgrade tray popup with System packages opened">
+</p>
 
 ## What it shows
 

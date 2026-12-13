@@ -10,8 +10,9 @@
  * Design notes:
  * - The widget reads $XDG_STATE_HOME/topgrade-tray/state.json. The network
  *   checks run in the checker, a separate process, so a slow check never
- *   blocks plasmashell. It runs a minute after the widget loads, then every
- *   checkIntervalHours (setting), on Check now, and at the end of Update all.
+ *   blocks plasmashell. It runs when the last result is older than
+ *   checkIntervalHours (setting; looked at on load and every minute), on
+ *   Check now, and at the end of Update all.
  * - Commands go through Plasma5Support's "executable" engine (shell command
  *   lines); newData fires when the command exits, and the state file is
  *   re-read then. Update all waits for the terminal window to close.
@@ -63,6 +64,7 @@ PlasmoidItem {
     property string readError: ""
     property bool checking: false
     property bool updating: false
+    property double lastAttempt: 0
 
     readonly property int count: trayState ? trayState.count : 0
     readonly property bool failed: loaded && (readError !== "" || !trayState || trayState.status !== "ok")
@@ -91,7 +93,20 @@ PlasmoidItem {
     function checkNow() {
         if (checking) return;
         checking = true;
+        lastAttempt = Date.now();
         exec.run(checkCmd);
+    }
+
+    // Check when the last result is older than the interval, by the clock: a
+    // long Timer would not count time asleep, and starts over at every login.
+    // After a failed check (often no network yet after login or waking), try
+    // again sooner.
+    function checkIfDue() {
+        if (checking || updating) return;
+        const interval = Math.max(1, Plasmoid.configuration.checkIntervalHours) * 3600 * 1000;
+        const wait = failed ? Math.min(interval, 10 * 60 * 1000) : interval;
+        const checkedAt = trayState ? new Date(trayState.checked_at).getTime() || 0 : 0;
+        if (Date.now() - Math.max(checkedAt, lastAttempt) >= wait) checkNow();
     }
 
     function runUpdate() {
@@ -120,6 +135,7 @@ PlasmoidItem {
                 if (data["exit code"] !== 0) {
                     root.readError = "No check result yet";
                     root.trayState = null;
+                    root.checkIfDue();
                     return;
                 }
                 try {
@@ -129,6 +145,7 @@ PlasmoidItem {
                     root.readError = "Cannot read the check result: " + e;
                     root.trayState = null;
                 }
+                root.checkIfDue();
                 return;
             }
             if (source === root.checkCmd) root.checking = false;
@@ -138,27 +155,13 @@ PlasmoidItem {
     }
 
     // Re-read the state file every minute (another instance, or a run from a
-    // terminal, may have written it).
+    // terminal, may have written it); each read ends in checkIfDue().
     Timer {
         interval: 60 * 1000
         running: true
         repeat: true
         triggeredOnStart: true
         onTriggered: root.readState()
-    }
-
-    // The checks themselves: a minute after loading (not in the login rush),
-    // then every checkIntervalHours.
-    Timer {
-        interval: 60 * 1000
-        running: true
-        onTriggered: root.checkNow()
-    }
-    Timer {
-        interval: Math.max(1, Plasmoid.configuration.checkIntervalHours) * 3600 * 1000
-        running: true
-        repeat: true
-        onTriggered: root.checkNow()
     }
 
     compactRepresentation: MouseArea {

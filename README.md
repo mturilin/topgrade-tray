@@ -27,8 +27,10 @@ Every category your topgrade config covers, each with a status:
 | **Offline** / **Failed** | the check could not run; hover for the reason |
 | **N/A** | topgrade runs this step, but it cannot be previewed (for example topgrade's `shell` step, shown as *Fish plugins*) |
 
-The tray icon shows the total. Checks run a minute after login, then every
-2 hours (configurable), and when you click the refresh button.
+The tray icon shows the total. It checks again whenever the last result is
+more than 2 hours old (configurable), also right after login or waking from
+sleep, and when you click the refresh button. When the popup is too narrow for
+both versions, it shows only the new one.
 
 ## What is checked
 

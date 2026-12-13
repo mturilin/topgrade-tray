@@ -19,8 +19,12 @@
  *   error on hover), neutral grey "N/A". Pills and the Update all button share
  *   the Available column's width, so they form one column on the right.
  * - Versions are plain text: Installed dimmed, Available in normal colour.
- *   The version columns share widths measured with FontMetrics so they line
- *   up across categories; the column header uses the same widths.
+ *   The columns share widths measured with FontMetrics so they line up
+ *   across categories; the column header uses the same widths.
+ * - The package name comes first when space is short: if the names and both
+ *   versions do not fit side by side (the usual tray popup), the Installed
+ *   column is hidden and the installed version moves to the row's tooltip.
+ *   Available never takes more than half the table; longer ones are elided.
  * - One ListView over a ListModel with `section.property: "category"`. A
  *   section without updates still needs one row to exist, so it gets a
  *   zero-height "none" row.
@@ -59,8 +63,18 @@ PlasmaExtras.Representation {
     // The list's scrollbar takes width from the rows only; the column header
     // and the footer add it so their right edges stay in line with the rows.
     readonly property int scrollbarWidth: Math.max(0, scroller.width - list.width)
-    property int colInstalledWidth: 0
-    property int colAvailableWidth: 0
+    // Widest text of each column, measured in rebuild().
+    property int nameTextWidth: 0
+    property int installedTextWidth: 0
+    property int availableTextWidth: 0
+
+    // From the start of a row's text to its right edge.
+    readonly property int tableWidth: Math.max(0, width - rowIndent - sidePad - scrollbarWidth)
+    readonly property int colAvailableWidth: Math.min(availableTextWidth, Math.floor((tableWidth - colGap) / 2))
+    readonly property int colInstalledWidth: installedTextWidth
+    // An unusually long name does not hide the column on its own.
+    readonly property bool showInstalled: tableWidth >= Math.min(nameTextWidth, Kirigami.Units.gridUnit * 14)
+        + installedTextWidth + availableTextWidth + colGap * 2
 
     // Source metadata by section label (status, note, count, error).
     property var meta: ({})
@@ -121,6 +135,7 @@ PlasmaExtras.Representation {
         srcs.sort((a, b) => (rank[statusOf(a.s)] - rank[statusOf(b.s)]) || (a.i - b.i));
 
         const m = {};
+        let wName = fm.advanceWidth("Package");
         let wInst = fm.advanceWidth("Installed");
         let wAvail = Math.max(fm.advanceWidth("Available"), Kirigami.Units.gridUnit * 6);
         for (const { s } of srcs) {
@@ -129,6 +144,7 @@ PlasmaExtras.Representation {
             if (status === "updates") {
                 for (const it of s.items) {
                     rowsModel.append({ category: s.label, kind: "item", name: displayName(it.name), fullName: it.name, current: it.current || "", next: it.new || "" });
+                    wName = Math.max(wName, fm.advanceWidth(displayName(it.name)));
                     wInst = Math.max(wInst, fm.advanceWidth(it.current || ""));
                     wAvail = Math.max(wAvail, fm.advanceWidth(it.new || ""));
                 }
@@ -137,9 +153,9 @@ PlasmaExtras.Representation {
             }
         }
         meta = m;
-        const cap = Kirigami.Units.gridUnit * 9;
-        colInstalledWidth = Math.ceil(Math.min(wInst, cap));
-        colAvailableWidth = Math.ceil(Math.min(wAvail, cap));
+        nameTextWidth = Math.ceil(wName);
+        installedTextWidth = Math.ceil(wInst);
+        availableTextWidth = Math.ceil(wAvail);
     }
 
     onStChanged: rebuild()
@@ -271,7 +287,7 @@ PlasmaExtras.Representation {
                         { label: "Package", w: -1 },
                         { label: "Installed", w: full.colInstalledWidth },
                         { label: "Available", w: full.colAvailableWidth }
-                    ]
+                    ].filter(c => c.label !== "Installed" || full.showInstalled)
                     delegate: PlasmaComponents3.Label {
                         required property var modelData
                         Layout.fillWidth: modelData.w < 0
@@ -423,11 +439,12 @@ PlasmaExtras.Representation {
                         Layout.fillWidth: true
                         text: row.name
                         elide: Text.ElideRight
-                        PlasmaComponents3.ToolTip.text: row.fullName
-                        PlasmaComponents3.ToolTip.visible: hover.hovered && row.fullName !== row.name
+                        PlasmaComponents3.ToolTip.text: row.fullName + "\n" + (row.current ? row.current + " → " : "") + row.next
+                        PlasmaComponents3.ToolTip.visible: hover.hovered
                         PlasmaComponents3.ToolTip.delay: Kirigami.Units.toolTipDelay
                     }
                     PlasmaComponents3.Label {
+                        visible: full.showInstalled
                         Layout.preferredWidth: full.colInstalledWidth
                         text: row.current || "—"
                         opacity: 0.6
@@ -448,7 +465,7 @@ PlasmaExtras.Representation {
         width: parent.width - Kirigami.Units.gridUnit * 4
         visible: !full.hasSections
         text: "No check result yet"
-        explanation: tray.readError || "The first check runs a minute after the widget loads."
+        explanation: tray.readError || "The first check is running or about to start."
         helpfulAction: Kirigami.Action {
             icon.name: "view-refresh"
             text: "Check now"

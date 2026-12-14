@@ -8,7 +8,7 @@
         "Id": "io.github.mturilin.topgradetray",
         "License": "MIT",
         "Name": "topgrade tray",
-        "Version": "0.1.1",
+        "Version": "0.2.0",
         "Website": "https://github.com/mturilin/topgrade-tray"
     },
     "X-Plasma-API-Minimum-Version": "6.0",

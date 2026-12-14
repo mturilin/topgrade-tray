@@ -12,9 +12,10 @@ Why: topgrade upgrades everything in one run but cannot report what is
 Design notes:
 - Each topgrade entry maps to zero or more checks:
     `only` steps: system (pacman + AUR, or zypper), flatpak, mise, firmware;
-    [commands] / [pre_commands] / [post_commands]: by name, a custom check
-    from ~/.config/topgrade-tray/checks.toml; `omarchy update` is built in
-    (Omarchy's updater: pacman + AUR + mise).
+    [commands] / [pre_commands] / [post_commands]: only `omarchy update`
+    (Omarchy's updater: pacman + AUR + mise). What any other command updates
+    cannot be known from its name, and there is deliberately no setting for
+    it: topgrade.toml is the only configuration.
   An entry with no check becomes a category with status "na" and a short
   note, so nothing topgrade runs is silently left out.
 - Every category has a status the widget shows as a pill: "updates", "ok",
@@ -43,13 +44,11 @@ import fcntl
 import json
 import os
 import re
-import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
 import tomllib
-import urllib.request
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -57,7 +56,6 @@ HOME = Path.home()
 CONFIG_HOME = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config"))
 STATE_HOME = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local" / "state"))
 DEFAULT_CONFIG = CONFIG_HOME / "topgrade.toml"
-DEFAULT_CHECKS = CONFIG_HOME / "topgrade-tray" / "checks.toml"
 DEFAULT_STATE = STATE_HOME / "topgrade-tray" / "state.json"
 TIMEOUT = 180
 
@@ -87,17 +85,16 @@ class CheckError(Exception):
     pass
 
 
-def run(cmd, ok_codes=(0,), shell=False):
+def run(cmd, ok_codes=(0,)):
     try:
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=TIMEOUT, shell=shell)
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=TIMEOUT)
     except FileNotFoundError:
         raise CheckError(f"{cmd[0]} not found")
     except subprocess.TimeoutExpired:
         raise CheckError(f"timed out after {TIMEOUT}s")
     if p.returncode not in ok_codes:
         msg = (p.stderr or p.stdout).strip().splitlines()
-        shown = cmd if isinstance(cmd, str) else " ".join(cmd)
-        raise CheckError(f"{shown} exited {p.returncode}" + (f": {msg[-1]}" if msg else ""))
+        raise CheckError(f"{' '.join(cmd)} exited {p.returncode}" + (f": {msg[-1]}" if msg else ""))
     return p
 
 
@@ -107,7 +104,7 @@ ARROW = re.compile(r"^(\S+)\s+(\S+)\s+->\s+(\S+)")
 
 
 def parse_arrows(text):
-    """`name current -> new` lines (checkupdates, paru/yay -Qua, custom checks)."""
+    """`name current -> new` lines (checkupdates, paru/yay -Qua)."""
     items = []
     for line in text.splitlines():
         m = ARROW.match(line.strip())
@@ -157,10 +154,6 @@ def parse_fwupd(text):
         if releases:
             items.append({"name": dev.get("Name", "device"), "current": dev.get("Version", ""), "new": releases[0].get("Version", "")})
     return items
-
-
-def version_tuple(v):
-    return tuple(int(x) for x in re.findall(r"\d+", v.split("-")[0]))
 
 
 def aur_failed(returncode, stdout, stderr):
@@ -221,35 +214,6 @@ BUILTIN = {
 }
 
 
-def github_latest(repo):
-    req = urllib.request.Request(
-        f"https://api.github.com/repos/{repo}/releases/latest",
-        headers={"Accept": "application/vnd.github+json", "User-Agent": "topgrade-tray"},
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as r:
-            return json.load(r)["tag_name"].lstrip("v")
-    except Exception as e:
-        raise CheckError(f"GitHub latest release of {repo}: {e}")
-
-
-def check_custom(name, spec):
-    """A check from checks.toml for the topgrade command `name`."""
-    kind = spec.get("type")
-    if kind == "command":
-        return parse_arrows(run(spec["command"], shell=True).stdout)
-    if kind == "github-release":
-        out = run(shlex.split(spec["version_command"])).stdout
-        m = re.search(r"(\d+(?:\.\d+)+\S*)", out)
-        if not m:
-            raise CheckError(f"cannot read a version from: {out.strip()[:80]}")
-        current, latest = m[1], github_latest(spec["repo"])
-        if version_tuple(latest) > version_tuple(current):
-            return [{"name": spec.get("package", name.lower()), "current": current, "new": latest}]
-        return []
-    raise CheckError(f'checks.toml: "{name}" has unknown type {kind!r} (use "command" or "github-release")')
-
-
 # ── Mapping topgrade.toml to categories ─────────────────────────────────────
 
 def fisher_installed():
@@ -269,10 +233,10 @@ def system_checks(which=shutil.which):
     return None
 
 
-def plan(config, custom, which=shutil.which, has_fisher=fisher_installed):
+def plan(config, which=shutil.which, has_fisher=fisher_installed):
     """Categories to show, in order: dicts with id, label and either
-    `builtin` (a BUILTIN key), `custom` (a checks.toml spec) or `note` (N/A)."""
-    builtins, customs, na = [], [], []
+    `builtin` (a BUILTIN key) or `note` (N/A)."""
+    builtins, na = [], []
 
     def add(*ids):
         for i in ids:
@@ -282,14 +246,12 @@ def plan(config, custom, which=shutil.which, has_fisher=fisher_installed):
     def na_cat(key, note, label=None):
         na.append({"id": f"na:{key}", "label": label or STEP_LABELS.get(key, key), "note": note})
 
-    def commands(kind, table):
+    def commands(table):
         for name, cmd in (table or {}).items():
-            if name in custom:
-                customs.append({"id": f"custom:{name}", "label": name, "custom": custom[name]})
-            elif "omarchy update" in cmd:
+            if "omarchy update" in cmd:
                 add("pacman", "aur", "mise")
             else:
-                na_cat(name, f"{kind}, no check in checks.toml", label=name)
+                na_cat(name, "your own command", label=name)
 
     only = (config.get("misc") or {}).get("only")
     if only is None:
@@ -307,17 +269,17 @@ def plan(config, custom, which=shutil.which, has_fisher=fisher_installed):
             if which({"firmware": "fwupdmgr"}.get(step, step)):
                 add(step)
         elif step == "custom_commands":
-            commands("command", config.get("commands"))
+            commands(config.get("commands"))
         elif step == "shell":
             na_cat("shell", "no preview" if has_fisher() else "fisher not installed")
         else:
             na_cat(step, "no preview")
-    commands("pre command", config.get("pre_commands"))
-    commands("post command", config.get("post_commands"))
+    commands(config.get("pre_commands"))
+    commands(config.get("post_commands"))
 
     order = list(BUILTIN)
     cats = [{"id": b, "label": LABELS[b], "builtin": b} for b in sorted(builtins, key=order.index)]
-    return cats + customs + na
+    return cats + na
 
 
 def run_category(cat):
@@ -326,26 +288,16 @@ def run_category(cat):
         source["status"] = "na"
         return source
     try:
-        items = BUILTIN[cat["builtin"]]() if "builtin" in cat else check_custom(cat["label"], cat["custom"])
+        items = BUILTIN[cat["builtin"]]()
         source["items"] = items
         source["status"] = "updates" if items else "ok"
-    except (CheckError, json.JSONDecodeError, KeyError) as e:
-        source["error"] = f"checks.toml: missing {e}" if isinstance(e, KeyError) else str(e)
+    except (CheckError, json.JSONDecodeError) as e:
+        source["error"] = str(e)
         source["status"] = "error"
     return source
 
 
 # ── Main ─────────────────────────────────────────────────────────────────────
-
-def load_toml(path, required):
-    try:
-        with open(path, "rb") as f:
-            return tomllib.load(f)
-    except FileNotFoundError:
-        if required:
-            raise
-        return {}
-
 
 def write_state(path, state):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -359,7 +311,6 @@ def write_state(path, state):
 def main():
     ap = argparse.ArgumentParser(description="List what topgrade would update; write topgrade-tray's state file.")
     ap.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="topgrade config (default: %(default)s)")
-    ap.add_argument("--checks", type=Path, default=DEFAULT_CHECKS, help="custom checks (default: %(default)s)")
     ap.add_argument("--state", type=Path, default=DEFAULT_STATE, help="state file to write (default: %(default)s)")
     args = ap.parse_args()
 
@@ -375,15 +326,15 @@ def main():
             "sources": [],
         }
         try:
-            config = load_toml(args.config, required=True)
-            custom = load_toml(args.checks, required=False).get("checks", {})
+            with open(args.config, "rb") as f:
+                config = tomllib.load(f)
         except (OSError, tomllib.TOMLDecodeError) as e:
             state.update(status="error", error=f"cannot read the configuration: {e}")
             write_state(args.state, state)
             print(state["error"], file=sys.stderr)
             return 1
 
-        state["sources"] = [run_category(c) for c in plan(config, custom)]
+        state["sources"] = [run_category(c) for c in plan(config)]
         state["count"] = sum(len(s["items"]) for s in state["sources"])
         failed = [s for s in state["sources"] if s["status"] == "error"]
         if failed:

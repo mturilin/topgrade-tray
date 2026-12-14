@@ -6,7 +6,7 @@
 #      pkgver and the sha256sum (updpkgsums) for each release tag.
 # Maintainer: Mikhail Turilin
 pkgname=plasma6-applets-topgrade-tray
-pkgver=0.1.1
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Plasma 6 system tray widget: shows what topgrade would update, and runs it"
 arch=('any')

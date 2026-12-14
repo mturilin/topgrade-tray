@@ -1,12 +1,12 @@
 """
 What: Unit tests for the checker: output parsers, the topgrade.toml → category
-      mapping, custom checks, and the state file a run writes.
+      mapping, and the state file a run writes.
 Why: The checker runs unattended; a parser that silently returns nothing would
      show "up to date" when it is not.
 Design notes: Standard library unittest; the checker has no .py suffix, so it
      is loaded with SourceFileLoader. Commands are never run here: `which` and
-     the fisher probe are injected, and run_category tests use custom
-     "command" checks that only echo.
+     the fisher probe are injected, and run_category tests replace the
+     built-in check with a stub.
 Run: `make test` (or `python3 -m unittest discover -s tests`).
 """
 
@@ -18,6 +18,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.dont_write_bytecode = True  # keep __pycache__ out of package/
 
@@ -71,14 +72,9 @@ class Parsers(unittest.TestCase):
     def test_aur_error_is_a_failure(self):
         self.assertEqual(tc.aur_failed(1, "", "error: could not connect\n"), "error: could not connect")
 
-    def test_version_tuple(self):
-        self.assertGreater(tc.version_tuple("1.3.1"), tc.version_tuple("1.3.0"))
-        self.assertEqual(tc.version_tuple("1.1.1-rc5"), (1, 1, 1))
-
-
 class Plan(unittest.TestCase):
-    def ids(self, config, custom=None, which=which_of(), fisher=False):
-        return [(c["id"], c["label"]) for c in tc.plan(config, custom or {}, which=which, has_fisher=lambda: fisher)]
+    def ids(self, config, which=which_of(), fisher=False):
+        return [(c["id"], c["label"]) for c in tc.plan(config, which=which, has_fisher=lambda: fisher)]
 
     def test_arch_system(self):
         got = self.ids({"misc": {"only": ["system"]}}, which=which_of("pacman"))
@@ -89,7 +85,7 @@ class Plan(unittest.TestCase):
         self.assertEqual(got, [("zypper", "System packages")])
 
     def test_unknown_distro_is_na(self):
-        cats = tc.plan({"misc": {"only": ["system"]}}, {}, which=which_of(), has_fisher=lambda: False)
+        cats = tc.plan({"misc": {"only": ["system"]}}, which=which_of(), has_fisher=lambda: False)
         self.assertEqual(cats[0]["note"], "no check for this distro yet")
 
     def test_missing_tools_are_skipped(self):
@@ -103,37 +99,37 @@ class Plan(unittest.TestCase):
                                ("na:shell", "Fish plugins")])
 
     def test_shell_note_follows_fisher(self):
-        cats = tc.plan({"misc": {"only": ["shell"]}}, {}, which=which_of(), has_fisher=lambda: False)
+        cats = tc.plan({"misc": {"only": ["shell"]}}, which=which_of(), has_fisher=lambda: False)
         self.assertEqual(cats[0]["note"], "fisher not installed")
-        cats = tc.plan({"misc": {"only": ["shell"]}}, {}, which=which_of(), has_fisher=lambda: True)
+        cats = tc.plan({"misc": {"only": ["shell"]}}, which=which_of(), has_fisher=lambda: True)
         self.assertEqual(cats[0]["note"], "no preview")
 
-    def test_custom_command_with_and_without_check(self):
-        config = {"misc": {"only": ["custom_commands"]}, "commands": {"Voxtype": "voxtype-install.fish", "Other": "x"}}
-        custom = {"Voxtype": {"type": "github-release", "repo": "a/b", "version_command": "b --version"}}
-        cats = tc.plan(config, custom, which=which_of(), has_fisher=lambda: False)
-        self.assertEqual(cats[0]["id"], "custom:Voxtype")
-        self.assertEqual(cats[1], {"id": "na:Other", "label": "Other", "note": "command, no check in checks.toml"})
+    def test_own_command_is_na(self):
+        config = {"misc": {"only": ["custom_commands"]}, "commands": {"My tool": "my-tool-update"}}
+        cats = tc.plan(config, which=which_of(), has_fisher=lambda: False)
+        self.assertEqual(cats, [{"id": "na:My tool", "label": "My tool", "note": "your own command"}])
 
     def test_no_only_list(self):
-        cats = tc.plan({}, {}, which=which_of(), has_fisher=lambda: False)
+        cats = tc.plan({}, which=which_of(), has_fisher=lambda: False)
         self.assertEqual(cats[0]["label"], "Other topgrade steps")
 
 
 class Categories(unittest.TestCase):
-    def test_custom_command_check(self):
-        cat = {"id": "custom:My", "label": "My", "custom": {"type": "command", "command": "echo 'mytool 2.0 -> 2.1'"}}
-        src = tc.run_category(cat)
-        self.assertEqual((src["status"], src["items"]), ("updates", [{"name": "mytool", "current": "2.0", "new": "2.1"}]))
+    CAT = {"id": "mise", "label": "mise tools", "builtin": "mise"}
 
-    def test_custom_unknown_type_is_error(self):
-        src = tc.run_category({"id": "custom:X", "label": "X", "custom": {"type": "nope"}})
-        self.assertEqual(src["status"], "error")
+    def run_with(self, check):
+        with mock.patch.dict(tc.BUILTIN, mise=check):
+            return tc.run_category(self.CAT)
 
-    def test_custom_missing_key_is_error(self):
-        src = tc.run_category({"id": "custom:X", "label": "X", "custom": {"type": "command"}})
-        self.assertEqual(src["status"], "error")
-        self.assertIn("missing", src["error"])
+    def test_updates_and_ok(self):
+        items = [{"name": "node", "current": "2.0", "new": "2.1"}]
+        src = self.run_with(lambda: items)
+        self.assertEqual((src["status"], src["items"]), ("updates", items))
+        self.assertEqual(self.run_with(lambda: [])["status"], "ok")
+
+    def test_failed_check_is_error(self):
+        src = self.run_with(lambda: tc.run(["false"]))
+        self.assertEqual((src["status"], src["error"]), ("error", "false exited 1"))
 
     def test_na(self):
         src = tc.run_category({"id": "na:shell", "label": "Fish plugins", "note": "fisher not installed"})
@@ -145,13 +141,13 @@ class EndToEnd(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             d = Path(d)
             (d / "topgrade.toml").write_text('[misc]\nonly = ["custom_commands"]\n[commands]\n"My" = "x"\n')
-            (d / "checks.toml").write_text('[checks."My"]\ntype = "command"\ncommand = "echo \'a 1 -> 2\'"\n')
             p = subprocess.run([sys.executable, str(CHECKER), "--config", str(d / "topgrade.toml"),
-                                "--checks", str(d / "checks.toml"), "--state", str(d / "s.json")],
+                                "--state", str(d / "s.json")],
                                capture_output=True, text=True)
             self.assertEqual(p.returncode, 0, p.stderr)
             state = json.loads((d / "s.json").read_text())
-            self.assertEqual((state["version"], state["status"], state["count"]), (2, "ok", 1))
+            self.assertEqual((state["version"], state["status"], state["count"]), (2, "ok", 0))
+            self.assertEqual([s["status"] for s in state["sources"]], ["na"])
 
     def test_missing_config_is_error_state(self):
         with tempfile.TemporaryDirectory() as d:

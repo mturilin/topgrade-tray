@@ -43,7 +43,7 @@ both versions, it shows only the new one.
 | `mise` | `mise outdated --json` (installed tools only) |
 | `firmware` | `fwupdmgr get-updates` |
 | `omarchy update` as a command | Omarchy's updater: pacman + AUR + mise |
-| your own `[commands]` | a check you declare (below), else N/A |
+| your own `[commands]` | N/A: the widget cannot know what they update. *Update all* still runs them |
 
 A step missing its tool (no flatpak installed, say) is left out, as topgrade
 skips it too. Without an `only` list in `topgrade.toml` topgrade runs every
@@ -82,37 +82,10 @@ Right-click the icon → *Configure*:
   `<terminal> sh -c 'topgrade --keep; <check again>'`.
 - **Check every N hours** (default 2).
 
-## Custom checks
-
-topgrade runs your own commands from `[commands]` (and `[pre_commands]`,
-`[post_commands]`). The widget cannot know what such a command updates, so it
-shows N/A for it, unless you tell it how to check, in
-`~/.config/topgrade-tray/checks.toml`, keyed by the command's name in
-`topgrade.toml`.
-
-A tool you install from GitHub releases:
-
-```toml
-# topgrade.toml:  [commands]  "Voxtype" = "voxtype-install.fish"
-[checks."Voxtype"]
-type = "github-release"
-repo = "peteonrails/voxtype"          # owner/name on GitHub
-version_command = "voxtype --version" # its output must contain the version
-```
-
-Anything else: a command that prints one line per pending update, as
-`name current -> new`:
-
-```toml
-[checks."My tool"]
-type = "command"
-command = "my-tool --outdated"
-```
-
 ## How it works
 
 `package/contents/code/topgrade-tray-check` (Python, standard library) reads
-`topgrade.toml` and `checks.toml`, runs the checks, and writes
+`topgrade.toml`, runs the checks, and writes
 `$XDG_STATE_HOME/topgrade-tray/state.json` (default `~/.local/state/…`). The
 widget runs it in the background and only reads that file, so a slow check
 never blocks the panel. Run it in a terminal to see the same result:
